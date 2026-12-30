@@ -1,0 +1,8 @@
+name = "hms-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "development"
+WEB_ORIGIN = "http://localhost:5173"
