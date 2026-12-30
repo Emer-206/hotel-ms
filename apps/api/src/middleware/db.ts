@@ -3,7 +3,7 @@ import { createDb } from '@hms/db';
 import type { AppEnv } from '../types';
 
 export const withDb = createMiddleware<AppEnv>(async (c, next) => {
-  const connectionString = c.env.DATABASE_URL ?? c.env.HYPERDRIVE?.connectionString;
+  const connectionString = c.env.HYPERDRIVE?.connectionString ?? c.env.DATABASE_URL;
   if (!connectionString) {
     return c.json({ error: 'Database is not configured' }, 500);
   }

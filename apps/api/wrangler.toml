@@ -6,3 +6,10 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 ENVIRONMENT = "development"
 WEB_ORIGIN = "http://localhost:5173"
+
+[env.production]
+vars = { ENVIRONMENT = "production", WEB_ORIGIN = "https://hotel-ms.pages.dev" }
+
+[[env.production.hyperdrive]]
+binding = "HYPERDRIVE"
+id = "0a4092720a48473d850b5fb776f829a2"
