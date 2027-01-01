@@ -23,6 +23,7 @@ import { RoomsSetupPage } from './pages/accommodation/RoomsSetupPage';
 import { PayrollPage } from './pages/payroll/PayrollPage';
 import { EventsPage } from './pages/events/EventsPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { MaintenancePage } from './pages/maintenance/MaintenancePage';
 
 function Protected({ children }: { children: ReactNode }) {
   const { session, isLoading } = useAuth();
@@ -66,6 +67,7 @@ export function App() {
 <Route path="/payroll" element={<Protected><PayrollPage /></Protected>} />
 <Route path="/events" element={<Protected><EventsPage /></Protected>} />
 <Route path="/reports" element={<Protected><ReportsPage /></Protected>} />
+<Route path="/maintenance" element={<Protected><MaintenancePage /></Protected>} />
           <Route path="/settings" element={<Protected><SettingsPage /></Protected>} />
           <Route path="/audit-logs" element={<Protected><AuditLogsPage /></Protected>} />
           <Route path="*" element={<Navigate to="/" replace />} />

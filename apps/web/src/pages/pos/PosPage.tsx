@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, Minus, ShoppingCart, X, UtensilsCrossed } from 'lucide-react';
 import { apiFetch } from '../../lib/api';
 import { useAuth } from '../../context/AuthContext';
+import { printHtml, beep } from '../../lib/print';
 
 type Table = { id: string; code: string; name: string; area: string | null; capacity: number; status: string; isActive: boolean };
 type MenuCategory = { id: string; name: string; sortOrder: number; isActive: boolean };
@@ -250,12 +251,21 @@ function OrdersList({ orders, onSelect }: { orders: OrderSummary[]; onSelect: (i
 
 function OrderDetailModal({ orderId, canServe, canPay, canManage, onClose }: { orderId: string; canServe: boolean; canPay: boolean; canManage: boolean; onClose: () => void }) {
   const queryClient = useQueryClient();
-  const [payMethod, setPayMethod] = useState<'cash' | 'mtn' | 'airtel' | 'bank' | 'credit'>('cash');
+  const [payMethod, setPayMethod] = useState<'cash' | 'mtn' | 'airtel' | 'bank' | 'credit' | 'room'>('cash');
+  const [payReservationId, setPayReservationId] = useState('');
   const [payAmount, setPayAmount] = useState('');
   const [payRef, setPayRef] = useState('');
+  const [payKey, setPayKey] = useState(() => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `k-${Date.now()}-${Math.random()}`));
+  const [reversalPayId, setReversalPayId] = useState<string | null>(null);
+  const [reversalReason, setReversalReason] = useState('');
   const [cancelReason, setCancelReason] = useState('');
 
   const detailQuery = useQuery({ queryKey: ['pos-order', orderId], queryFn: () => apiFetch<OrderDetail>(`/api/pos/orders/${orderId}`) });
+  const checkedInRes = useQuery({
+    queryKey: ['acc-checked-in'],
+    queryFn: () => apiFetch<{ data: { id: string; reservationNumber: string; guestName: string }[] }>('/api/accommodation/reservations?status=checked_in'),
+    enabled: payMethod === 'room'
+  });
 
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ['pos-order', orderId] });
@@ -269,8 +279,39 @@ function OrderDetailModal({ orderId, canServe, canPay, canManage, onClose }: { o
   });
   const cancelMut = useMutation({ mutationFn: () => apiFetch(`/api/pos/orders/${orderId}/cancel`, { method: 'POST', body: JSON.stringify({ reason: cancelReason || null }) }), onSuccess: refresh });
   const payMut = useMutation({
-    mutationFn: () => apiFetch(`/api/pos/orders/${orderId}/payments`, { method: 'POST', body: JSON.stringify({ method: payMethod, amount: Number(payAmount), reference: payRef.trim() || null }) }),
-    onSuccess: () => { setPayAmount(''); setPayRef(''); refresh(); }
+    mutationFn: () => apiFetch(`/api/pos/orders/${orderId}/payments`, {
+      method: 'POST',
+      body: JSON.stringify({
+        method: payMethod,
+        amount: Number(payAmount),
+        reference: payRef.trim() || null,
+        idempotencyKey: payKey,
+        reservationId: payMethod === 'room' ? payReservationId : undefined
+      })
+    }),
+    onSuccess: () => {
+      setPayAmount(''); setPayRef(''); setPayReservationId('');
+      setPayKey(typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `k-${Date.now()}-${Math.random()}`);
+      refresh();
+    }
+  });
+  const reversalMut = useMutation({
+    mutationFn: (pid: string) => apiFetch(`/api/pos/orders/${orderId}/payments/${pid}/reversal-request`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reversalReason.trim() })
+    }),
+    onSuccess: () => { setReversalPayId(null); setReversalReason(''); refresh(); }
+  });
+  const addItemMut = useMutation({
+    mutationFn: (mi: { id: string; productId: string; sellingPrice: number }) => apiFetch(`/api/pos/orders/${orderId}/items`, {
+      method: 'POST',
+      body: JSON.stringify({ menuItemId: mi.id, productId: mi.productId, quantity: 1, unitPrice: mi.sellingPrice })
+    }),
+    onSuccess: refresh
+  });
+  const removeItemMut = useMutation({
+    mutationFn: (itemId: string) => apiFetch(`/api/pos/orders/${orderId}/items/${itemId}`, { method: 'DELETE' }),
+    onSuccess: refresh
   });
 
   if (detailQuery.isLoading) return <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"><div className="bg-white rounded-2xl p-6 text-sm text-slate-500">Loading order…</div></div>;
@@ -281,6 +322,20 @@ function OrderDetailModal({ orderId, canServe, canPay, canManage, onClose }: { o
   const canServeNow = canServe && !order.servedAt && !['paid', 'cancelled'].includes(order.status);
   const canCancel = canManage && ['open', 'sent_to_kitchen', 'preparing', 'ready'].includes(order.status);
   const canPayNow = canPay && order.status !== 'cancelled' && order.balanceDue > 0.0001;
+
+  function printReceipt() {
+    const itemRows = items.map((it) => `<tr><td>${it.nameSnapshot}</td><td class="r">${it.quantity}</td><td class="r">${it.unitPrice.toLocaleString()}</td><td class="r">${it.lineTotal.toLocaleString()}</td></tr>`).join('');
+    const payRows = payments.map((p: any) => `<tr><td>${p.method}${p.reference ? ` (${p.reference})` : ''}</td><td class="r">${p.amount.toLocaleString()}</td><td>${new Date(p.paidAt).toLocaleString()}</td></tr>`).join('');
+    printHtml(`Receipt ${order.orderNumber}`, `
+      <h1>Rio Suites &amp; Hotel</h1>
+      <div class="muted">Receipt ${order.orderNumber} · ${new Date(order.createdAt).toLocaleString()}</div>
+      <table><thead><tr><th>Item</th><th class="r">Qty</th><th class="r">Unit</th><th class="r">Total</th></tr></thead><tbody>${itemRows}</tbody></table>
+      <div class="tot"><span>Total</span><span>${order.total.toLocaleString()} UGX</span></div>
+      <div class="tot"><span>Paid</span><span>${order.paidAmount.toLocaleString()} UGX</span></div>
+      <div class="tot"><span>Balance</span><span>${order.balanceDue.toLocaleString()} UGX</span></div>
+      ${payRows ? `<table><thead><tr><th>Payment</th><th class="r">Amount</th><th>Time</th></tr></thead><tbody>${payRows}</tbody></table>` : ''}
+    `);
+  }
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-start justify-center p-4 overflow-y-auto">
@@ -315,50 +370,82 @@ function OrderDetailModal({ orderId, canServe, canPay, canManage, onClose }: { o
           <div className="text-sm text-red-600">{((sendKitchenMut.error || serveMut.error || cancelMut.error) as Error).message}</div>
         )}
 
-        <div>
-          <h3 className="text-sm font-semibold text-slate-900 mb-2">Items</h3>
-          <div className="rounded-xl border border-slate-200 overflow-hidden">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                <tr><th className="px-3 py-2">Item</th><th className="px-3 py-2 text-right">Qty</th><th className="px-3 py-2 text-right">Unit</th><th className="px-3 py-2 text-right">Total</th><th className="px-3 py-2">Notes</th></tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {items.map((it) => (
-                  <tr key={it.id}>
-                    <td className="px-3 py-2">{it.nameSnapshot}</td>
-                    <td className="px-3 py-2 text-right">{it.quantity}</td>
-                    <td className="px-3 py-2 text-right">{it.unitPrice.toLocaleString()}</td>
-                    <td className="px-3 py-2 text-right">{it.lineTotal.toLocaleString()}</td>
-                    <td className="px-3 py-2 text-xs text-slate-500">{it.notes ?? '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+  <div>
+  <h3 className="text-sm font-semibold text-slate-900 mb-2">Items</h3>
+  <div className="rounded-xl border border-slate-200 overflow-hidden">
+    <table className="w-full text-sm text-left">
+      <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+        <tr><th className="px-3 py-2">Item</th><th className="px-3 py-2 text-right">Qty</th><th className="px-3 py-2 text-right">Unit</th><th className="px-3 py-2 text-right">Total</th><th className="px-3 py-2">Notes</th>{order.status === 'open' && <th className="px-3 py-2"></th>}</tr>
+      </thead>
+      <tbody className="divide-y divide-slate-100">
+        {items.map((it) => (
+          <tr key={it.id}>
+            <td className="px-3 py-2">{it.nameSnapshot}</td>
+            <td className="px-3 py-2 text-right">{it.quantity}</td>
+            <td className="px-3 py-2 text-right">{it.unitPrice.toLocaleString()}</td>
+            <td className="px-3 py-2 text-right">{it.lineTotal.toLocaleString()}</td>
+            <td className="px-3 py-2 text-xs text-slate-500">{it.notes ?? '—'}</td>
+            {order.status === 'open' && (
+              <td className="px-3 py-2 text-right">
+                <button onClick={() => removeItemMut.mutate(it.id)} disabled={removeItemMut.isPending} className="text-xs text-red-600">Remove</button>
+              </td>
+            )}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  {order.status === 'open' && (
+    <OpenOrderAddItems onAdd={(mi) => addItemMut.mutate(mi)} disabled={addItemMut.isPending} />
+  )}
+</div>
 
         {canPayNow && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
             <h3 className="text-sm font-semibold text-slate-900">Record Payment</h3>
-            <div className="grid gap-3 sm:grid-cols-4">
+                        <div className="grid gap-3 sm:grid-cols-4">
               <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as any)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
                 <option value="cash">Cash</option><option value="mtn">MTN Mobile Money</option><option value="airtel">Airtel Money</option>
                 <option value="bank">Bank</option><option value="credit">Credit</option>
+                <option value="room">Charge to Room</option>
               </select>
               <input type="number" step="0.01" min="0" value={payAmount} onChange={(e) => setPayAmount(e.target.value)} placeholder="Amount" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <input value={payRef} onChange={(e) => setPayRef(e.target.value)} placeholder="Reference (optional)" className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-              <button onClick={() => payMut.mutate()} disabled={payMut.isPending || !payAmount || Number(payAmount) <= 0} className="rounded-lg bg-slate-900 text-white text-sm px-3 py-2 disabled:opacity-60">{payMut.isPending ? 'Recording…' : 'Add Payment'}</button>
+              <button onClick={() => payMut.mutate()} disabled={payMut.isPending || !payAmount || Number(payAmount) <= 0 || (payMethod === 'room' && !payReservationId)} className="rounded-lg bg-slate-900 text-white text-sm px-3 py-2 disabled:opacity-60">{payMut.isPending ? 'Recording…' : 'Add Payment'}</button>
+              {payMethod === 'room' && (
+                <select value={payReservationId} onChange={(e) => setPayReservationId(e.target.value)} className="sm:col-span-4 rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+                  <option value="">Select checked-in guest…</option>
+                  {(checkedInRes.data?.data ?? []).map((r) => (
+                    <option key={r.id} value={r.id}>{r.reservationNumber} — {r.guestName}</option>
+                  ))}
+                </select>
+              )}
             </div>
             {payMut.isError && <div className="text-sm text-red-600">{(payMut.error as Error).message}</div>}
             {payments.length > 0 && (
               <div className="space-y-1">
                 <div className="text-xs font-medium text-slate-600">Payments</div>
-                {payments.map((p) => (
-                  <div key={p.id} className="flex items-center justify-between text-xs text-slate-700 bg-white border border-slate-200 rounded px-2 py-1">
-                    <span className="capitalize">{p.method}{p.reference ? ` · ${p.reference}` : ''}</span>
-                    <span>{p.amount.toLocaleString()} UGX · {new Date(p.paidAt).toLocaleTimeString()}</span>
-                  </div>
-                ))}
+                {payments.map((p: any) => (
+  <div key={p.id} className="bg-white border border-slate-200 rounded px-2 py-1 space-y-1">
+    <div className="flex items-center justify-between text-xs text-slate-700">
+      <span className="capitalize">{p.method}{p.reference ? ` · ${p.reference}` : ''}{p.status === 'reversed' ? ' · REVERSED' : ''}</span>
+      <span>{p.amount.toLocaleString()} UGX · {new Date(p.paidAt).toLocaleTimeString()}</span>
+    </div>
+    {p.status !== 'reversed' && p.method !== 'credit' && (
+      <div>
+        {reversalPayId === p.id ? (
+          <div className="flex gap-2">
+            <input value={reversalReason} onChange={(e) => setReversalReason(e.target.value)} placeholder="Reason" className="flex-1 rounded border border-slate-300 px-2 py-1 text-xs" />
+            <button onClick={() => reversalMut.mutate(p.id)} disabled={reversalMut.isPending || reversalReason.trim().length < 3} className="rounded bg-slate-900 text-white text-xs px-2 py-1">Submit</button>
+            <button onClick={() => { setReversalPayId(null); setReversalReason(''); }} className="text-xs text-slate-500">Cancel</button>
+          </div>
+        ) : (
+          <button onClick={() => setReversalPayId(p.id)} className="text-xs text-amber-700">Request reversal</button>
+        )}
+      </div>
+    )}
+  </div>
+))}
               </div>
             )}
           </div>
@@ -374,6 +461,24 @@ function OrderDetailModal({ orderId, canServe, canPay, canManage, onClose }: { o
             </div>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function OpenOrderAddItems({ onAdd, disabled }: { onAdd: (mi: { id: string; productId: string; sellingPrice: number }) => void; disabled: boolean }) {
+  const q = useQuery({ queryKey: ['pos-menu-items'], queryFn: () => apiFetch<{ data: { id: string; productId: string; name: string; sellingPrice: number; isAvailable: boolean }[] }>('/api/pos/menu-items') });
+  const items = (q.data?.data ?? []).filter((i) => i.isAvailable);
+  return (
+    <div className="mt-3">
+      <div className="text-xs font-medium text-slate-600 mb-1">Add item to this open order</div>
+      <div className="flex flex-wrap gap-2">
+        {items.map((m) => (
+          <button key={m.id} type="button" disabled={disabled} onClick={() => onAdd({ id: m.id, productId: m.productId, sellingPrice: m.sellingPrice })} className="rounded-lg border border-slate-300 px-2 py-1 text-xs hover:border-slate-900 disabled:opacity-50">
+            + {m.name} ({m.sellingPrice.toLocaleString()})
+          </button>
+        ))}
+        {items.length === 0 && <span className="text-xs text-slate-500">No available menu items.</span>}
       </div>
     </div>
   );

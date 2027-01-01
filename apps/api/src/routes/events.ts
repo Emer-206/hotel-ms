@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm';
 import {
   eventBookings, eventExpenses, eventPayments, eventServices, tillSessions, tillTransactions, venues
 } from '@hms/db';
@@ -159,6 +159,24 @@ eventsRoutes.post('/bookings', requirePermission('events.manage'), zValidator('j
         const v = await tx.select().from(venues)
           .where(and(eq(venues.id, body.venueId), eq(venues.hotelId, auth.hotelId))).limit(1);
         if (!v[0]) throw new BusinessError('Venue not found');
+
+        const eventDate = new Date(body.eventDate);
+        const dayStart = new Date(eventDate); dayStart.setUTCHours(0, 0, 0, 0);
+        const dayEnd = new Date(dayStart); dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+
+        const conflict = await tx.select({
+          bookingNumber: eventBookings.bookingNumber
+        }).from(eventBookings)
+          .where(and(
+            eq(eventBookings.hotelId, auth.hotelId),
+            eq(eventBookings.venueId, body.venueId),
+            inArray(eventBookings.status, ['booked', 'completed']),
+            gte(eventBookings.eventDate, dayStart),
+            lt(eventBookings.eventDate, dayEnd)
+          )).limit(1);
+        if ((conflict as any[])[0]) {
+          throw new BusinessError(`Venue already booked on that date (${(conflict as any[])[0].bookingNumber})`);
+        }
       }
       const bookingNumber = await nextDocumentNumber(tx, eventBookings, eventBookings.bookingNumber, auth.hotelId, 'EVT');
       const ins = await tx.insert(eventBookings).values({

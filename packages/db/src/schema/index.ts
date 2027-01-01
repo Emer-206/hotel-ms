@@ -7,3 +7,4 @@ export * from './accounting';
 export * from './accommodation';
 export * from './payroll';
 export * from './events';
+export * from './maintenance';

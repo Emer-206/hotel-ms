@@ -3,6 +3,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { hotels } from './tenant';
 import { users } from './security';
+import { orders } from './pos';
 
 export const buildings = pgTable(
   'buildings',
@@ -149,6 +150,7 @@ export const guestCharges = pgTable(
     hotelId: uuid('hotel_id').notNull().references(() => hotels.id, { onDelete: 'cascade' }),
     folioId: uuid('folio_id').notNull().references(() => guestFolios.id, { onDelete: 'cascade' }),
     reservationId: uuid('reservation_id').notNull().references(() => reservations.id, { onDelete: 'cascade' }),
+        orderId: uuid('order_id').references(() => orders.id, { onDelete: 'set null' }),
     chargeType: text('charge_type').notNull(), // room_night | restaurant | bar | other
     description: text('description').notNull(),
     quantity: numeric('quantity', { precision: 14, scale: 3 }).notNull().default('1'),

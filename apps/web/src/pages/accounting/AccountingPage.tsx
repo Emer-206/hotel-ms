@@ -12,7 +12,7 @@ type Approval = { id: string; requestType: string; entityType: string; entityId:
 
 export function AccountingPage() {
   const { hasPermission } = useAuth();
-  const [tab, setTab] = useState<'journal' | 'accounts' | 'trial' | 'approvals'>('journal');
+  const [tab, setTab] = useState<'journal' | 'accounts' | 'trial' | 'gl' | 'balance-sheet' | 'cash-flow' | 'approvals'>('journal');
   const [openEntryId, setOpenEntryId] = useState<string | null>(null);
   const [showNewJE, setShowNewJE] = useState(false);
 
@@ -20,6 +20,9 @@ export function AccountingPage() {
     { key: 'journal', label: 'Journal' },
     { key: 'accounts', label: 'Chart of Accounts' },
     { key: 'trial', label: 'Trial Balance' },
+    { key: 'gl', label: 'General Ledger' },
+    { key: 'balance-sheet', label: 'Balance Sheet' },
+    { key: 'cash-flow', label: 'Cash Flow' },
     ...(hasPermission('approvals.view') ? [{ key: 'approvals', label: 'Approvals' }] : [])
   ];
 
@@ -46,6 +49,9 @@ export function AccountingPage() {
       {tab === 'journal' && <JournalTab onOpen={setOpenEntryId} />}
       {tab === 'accounts' && <AccountsTab />}
       {tab === 'trial' && <TrialTab />}
+      {tab === 'gl' && <GeneralLedgerTab />}
+      {tab === 'balance-sheet' && <BalanceSheetTab />}
+      {tab === 'cash-flow' && <CashFlowTab />}
       {tab === 'approvals' && <ApprovalsTab />}
 
       {openEntryId && <JournalDetailModal entryId={openEntryId} onClose={() => setOpenEntryId(null)} />}
@@ -304,6 +310,224 @@ function NewJournalModal({ onClose }: { onClose: () => void }) {
           <button type="submit" disabled={mut.isPending || !balanced} className="rounded-lg bg-slate-900 text-white text-sm font-medium px-4 py-2 disabled:opacity-60">{mut.isPending ? 'Posting…' : 'Post Entry'}</button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function GeneralLedgerTab() {
+  const accountsQ = useQuery({ queryKey: ['acct-accounts'], queryFn: () => apiFetch<{ data: Account[] }>('/api/accounting/accounts') });
+  const accounts = accountsQ.data?.data ?? [];
+  const [accountId, setAccountId] = useState('');
+  const today = new Date().toISOString().slice(0, 10);
+  const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  const [from, setFrom] = useState(monthAgo);
+  const [to, setTo] = useState(today);
+
+  const qs = accountId
+    ? `?accountId=${accountId}&from=${encodeURIComponent(from + 'T00:00:00.000Z')}&to=${encodeURIComponent(to + 'T23:59:59.999Z')}`
+    : '';
+
+  const q = useQuery({
+    queryKey: ['acct-gl', qs],
+    queryFn: () => apiFetch<any>(`/api/accounting/reports/general-ledger${qs}`),
+    enabled: Boolean(accountId)
+  });
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-[240px]">
+          <label className="block text-xs font-medium text-slate-600 mb-1">Account</label>
+          <select value={accountId} onChange={(e) => setAccountId(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+            <option value="">Select account…</option>
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {a.name}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">From</label>
+          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">To</label>
+          <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+      </div>
+
+      {!accountId && <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">Select an account to view its ledger.</div>}
+      {q.isLoading && <div className="text-sm text-slate-500">Loading ledger…</div>}
+      {q.isError && <div className="text-sm text-red-600">Unable to load general ledger.</div>}
+
+      {q.data?.data && (
+        <>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-lg border border-slate-200 bg-white p-3">
+              <div className="text-xs text-slate-500">Account</div>
+              <div className="text-sm font-semibold">{q.data.data.account.code} — {q.data.data.account.name}</div>
+              <div className="text-xs text-slate-500 capitalize">{q.data.data.account.type} · {q.data.data.account.normalBalance}-normal</div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-3">
+              <div className="text-xs text-slate-500">Opening balance</div>
+              <div className="text-sm font-semibold">{q.data.data.openingBalance.toLocaleString()}</div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-3">
+              <div className="text-xs text-slate-500">Closing balance</div>
+              <div className="text-sm font-semibold">{q.data.data.closingBalance.toLocaleString()}</div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                <tr>
+                  <th className="px-3 py-2">Date</th><th className="px-3 py-2">Entry #</th>
+                  <th className="px-3 py-2">Description</th><th className="px-3 py-2">Ref</th>
+                  <th className="px-3 py-2 text-right">Debit</th><th className="px-3 py-2 text-right">Credit</th>
+                  <th className="px-3 py-2 text-right">Running</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {q.data.data.lines.map((l: any) => (
+                  <tr key={l.lineId}>
+                    <td className="px-3 py-2 text-xs text-slate-500">{new Date(l.entryDate).toLocaleDateString()}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{l.entryNumber}</td>
+                    <td className="px-3 py-2">{l.description}</td>
+                    <td className="px-3 py-2 text-xs text-slate-500">{l.referenceType ?? '—'}</td>
+                    <td className="px-3 py-2 text-right">{l.debit ? l.debit.toLocaleString() : ''}</td>
+                    <td className="px-3 py-2 text-right">{l.credit ? l.credit.toLocaleString() : ''}</td>
+                    <td className="px-3 py-2 text-right font-medium">{l.runningBalance.toLocaleString()}</td>
+                  </tr>
+                ))}
+                {q.data.data.lines.length === 0 && <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-500">No entries in range.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function BalanceSheetTab() {
+  const today = new Date().toISOString().slice(0, 10);
+  const [asOf, setAsOf] = useState(today);
+  const qs = `?to=${encodeURIComponent(asOf + 'T23:59:59.999Z')}`;
+  const q = useQuery({ queryKey: ['acct-bs', qs], queryFn: () => apiFetch<any>(`/api/accounting/reports/balance-sheet${qs}`) });
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">As of</label>
+          <input type="date" value={asOf} onChange={(e) => setAsOf(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+      </div>
+      {q.isLoading && <div className="text-sm text-slate-500">Loading balance sheet…</div>}
+      {q.isError && <div className="text-sm text-red-600">Unable to load balance sheet.</div>}
+      {q.data?.data && (
+        <>
+          <div className={`rounded-xl border p-4 ${q.data.data.totals.balanced ? 'border-emerald-200 bg-emerald-50' : 'border-red-200 bg-red-50'}`}>
+            <div className="flex flex-wrap items-center justify-between text-sm gap-2">
+              <span>Total Assets: <strong>{q.data.data.totals.assets.toLocaleString()}</strong></span>
+              <span>Liabilities + Equity: <strong>{q.data.data.totals.liabilitiesAndEquity.toLocaleString()}</strong></span>
+              <span>Difference: <strong>{q.data.data.totals.difference.toLocaleString()}</strong></span>
+            </div>
+          </div>
+          <div className="grid gap-4 md:grid-cols-2">
+            <BSBlock title="Assets" rows={q.data.data.assets.lines} total={q.data.data.assets.total} />
+            <BSBlock title="Liabilities" rows={q.data.data.liabilities.lines} total={q.data.data.liabilities.total} />
+          </div>
+          <BSBlock
+            title="Equity"
+            rows={[...q.data.data.equity.lines, { code: '—', name: 'Current Period Earnings', amount: q.data.data.equity.retainedEarnings }]}
+            total={q.data.data.equity.total}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function BSBlock({ title, rows, total }: { title: string; rows: { code: string; name: string; amount: number }[]; total: number }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+      <div className="px-4 py-3 border-b border-slate-100 text-sm font-semibold text-slate-900">{title}</div>
+      <table className="w-full text-sm text-left">
+        <tbody className="divide-y divide-slate-100">
+          {rows.map((r, idx) => (
+            <tr key={idx}><td className="px-3 py-2 font-mono text-xs">{r.code}</td><td className="px-3 py-2">{r.name}</td><td className="px-3 py-2 text-right">{r.amount.toLocaleString()}</td></tr>
+          ))}
+          {rows.length === 0 && <tr><td colSpan={3} className="px-3 py-4 text-center text-slate-500">No balances.</td></tr>}
+          <tr className="bg-slate-50 font-medium">
+            <td className="px-3 py-2" colSpan={2}>Total {title}</td>
+            <td className="px-3 py-2 text-right">{total.toLocaleString()}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function CashFlowTab() {
+  const today = new Date().toISOString().slice(0, 10);
+  const monthAgo = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+  const [from, setFrom] = useState(monthAgo);
+  const [to, setTo] = useState(today);
+  const qs = `?from=${encodeURIComponent(from + 'T00:00:00.000Z')}&to=${encodeURIComponent(to + 'T23:59:59.999Z')}`;
+  const q = useQuery({ queryKey: ['acct-cf', qs], queryFn: () => apiFetch<any>(`/api/accounting/reports/cash-flow${qs}`) });
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">From</label>
+          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">To</label>
+          <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+      </div>
+      {q.isLoading && <div className="text-sm text-slate-500">Loading cash flow…</div>}
+      {q.isError && <div className="text-sm text-red-600">Unable to load cash flow.</div>}
+      {q.data?.data && (
+        <>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-lg border border-slate-200 bg-white p-3"><div className="text-xs text-slate-500">Opening cash</div><div className="text-sm font-semibold">{q.data.data.opening.toLocaleString()}</div></div>
+            <div className="rounded-lg border border-slate-200 bg-white p-3"><div className="text-xs text-slate-500">Closing cash</div><div className="text-sm font-semibold">{q.data.data.closing.toLocaleString()}</div></div>
+            <div className="rounded-lg border border-slate-200 bg-white p-3"><div className="text-xs text-slate-500">Net change</div><div className="text-sm font-semibold">{(q.data.data.closing - q.data.data.opening).toLocaleString()}</div></div>
+          </div>
+          <CFSection title="Operating activities" data={q.data.data.operating} />
+          <CFSection title="Financing activities" data={q.data.data.financing} />
+          <CFSection title="Cash transfers (between cash accounts)" data={q.data.data.transfers} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function CFSection({ title, data }: { title: string; data: { inflow: number; outflow: number; net: number; lines: any[] } }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+      <div className="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-semibold text-slate-900">{title}</span>
+        <span className="text-xs text-slate-500">
+          In {data.inflow.toLocaleString()} · Out {data.outflow.toLocaleString()} · Net <strong>{data.net.toLocaleString()}</strong>
+        </span>
+      </div>
+      {data.lines.length > 0 && (
+        <table className="w-full text-sm text-left">
+          <tbody className="divide-y divide-slate-100">
+            {data.lines.map((l: any, idx: number) => (
+              <tr key={idx}>
+                <td className="px-3 py-2 font-mono text-xs">{l.entryNumber}</td>
+                <td className="px-3 py-2 text-xs text-slate-500">{new Date(l.entryDate).toLocaleDateString()}</td>
+                <td className="px-3 py-2">{l.description}</td>
+                <td className={`px-3 py-2 text-right font-medium ${l.amount < 0 ? 'text-red-700' : 'text-emerald-700'}`}>{l.amount.toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }

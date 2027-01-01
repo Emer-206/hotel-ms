@@ -4,7 +4,7 @@ import {
   LayoutDashboard, Settings, ScrollText, LogOut, Hotel,
   UtensilsCrossed, Package, Wallet, BookOpen, BedDouble,
   CalendarDays, Users, ShieldCheck, Warehouse, ArrowLeftRight,
-  ChefHat, ChevronDown, ChevronRight, BarChart3
+  ChefHat, ChevronDown, ChevronRight, BarChart3, Menu, X
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
@@ -74,7 +74,8 @@ const NAV_GROUPS: NavGroup[] = [
     permission: 'rooms.view',
     children: [
       { to: '/front-desk', label: 'Reservations & Folios', permission: 'rooms.view' },
-      { to: '/rooms/setup', label: 'Rooms Setup', permission: 'rooms.view' }
+      { to: '/rooms/setup', label: 'Rooms Setup', permission: 'rooms.view' },
+      { to: '/maintenance', label: 'Maintenance', permission: 'rooms.view' }
     ]
   },
   {
@@ -120,6 +121,15 @@ export function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
 
+  const [online, setOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []);
+
   // Auto-open the group that contains the current route
   const activeGroupKey = NAV_GROUPS.find((g) =>
     g.children.some((c) => location.pathname === c.to || location.pathname.startsWith(c.to + '/'))
@@ -128,12 +138,17 @@ export function Layout({ children }: { children: ReactNode }) {
   const [openKeys, setOpenKeys] = useState<Record<string, boolean>>(() =>
     activeGroupKey ? { [activeGroupKey]: true } : { inventory: true }
   );
+  const [mobileOpen, setMobileOpen] = useState(false);
 
   useEffect(() => {
     if (activeGroupKey) {
       setOpenKeys((prev) => ({ ...prev, [activeGroupKey]: true }));
     }
   }, [activeGroupKey]);
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname]);
 
   function toggleGroup(key: string) {
     setOpenKeys((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -153,7 +168,17 @@ export function Layout({ children }: { children: ReactNode }) {
 
   return (
     <div className="min-h-screen flex bg-slate-50">
-      <aside className="w-64 shrink-0 bg-slate-950 text-slate-300 flex flex-col">
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-900/50 lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+      <aside
+        className={`w-64 shrink-0 bg-slate-950 text-slate-300 flex flex-col fixed inset-y-0 left-0 z-50 transform transition-transform duration-200 lg:static lg:translate-x-0 ${
+          mobileOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
         <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">
           <div className="h-9 w-9 rounded-lg bg-teal-500/20 border border-teal-400/30 flex items-center justify-center">
             <Hotel className="h-4 w-4 text-teal-300" />
@@ -162,6 +187,14 @@ export function Layout({ children }: { children: ReactNode }) {
             <div className="text-sm font-semibold text-white truncate">{session?.hotel.name}</div>
             <div className="text-xs text-slate-400">{session?.hotel.code}</div>
           </div>
+          <button
+            type="button"
+            onClick={() => setMobileOpen(false)}
+            className="ml-auto lg:hidden text-slate-400 hover:text-white"
+            aria-label="Close menu"
+          >
+            <X className="h-5 w-5" />
+          </button>
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -236,11 +269,24 @@ export function Layout({ children }: { children: ReactNode }) {
       </aside>
 
       <main className="flex-1 min-w-0">
-        <header className="h-14 border-b border-slate-200 bg-white px-6 flex items-center justify-between">
-          <div className="text-sm text-slate-500">Hotel Management System</div>
-          <div className="text-xs text-slate-500">Local development</div>
+        {!online && (
+          <div className="bg-amber-100 text-amber-900 text-xs px-6 py-1">Offline — cached data shown; changes will sync when reconnected.</div>
+        )}
+        <header className="h-14 border-b border-slate-200 bg-white px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden inline-flex items-center justify-center rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
+              aria-label="Open menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="text-sm text-slate-500 truncate">Hotel Management System</div>
+          </div>
+          <div className="text-xs text-slate-500 hidden sm:block">Local development</div>
         </header>
-        <div className="p-6 max-w-6xl">{children}</div>
+        <div className="p-4 sm:p-6 max-w-6xl">{children}</div>
       </main>
     </div>
   );

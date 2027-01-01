@@ -16,6 +16,7 @@ tillRoutes.use('*', requireAuth);
 
 const openSessionSchema = z.object({
   openingFloat: z.number().nonnegative(),
+  businessDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   notes: z.string().trim().max(500).nullable().optional()
 });
 
@@ -139,8 +140,10 @@ tillRoutes.post('/sessions/open', requirePermission('cashier.till.open'), zValid
         )).limit(1);
       if (existing[0]) throw new BusinessError('You already have an open till session');
       const tillNumber = await nextDocumentNumber(tx, tillSessions, tillSessions.tillNumber, auth.hotelId, 'TILL');
+      const businessDate = body.businessDate ?? new Date().toISOString().slice(0, 10);
       const inserted = await tx.insert(tillSessions).values({
         hotelId: auth.hotelId, tillNumber,
+        businessDate,
         cashierUserId: auth.userId, status: 'open',
         openingFloat: body.openingFloat.toFixed(2),
         notes: body.notes ?? null

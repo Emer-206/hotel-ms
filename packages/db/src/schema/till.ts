@@ -11,6 +11,7 @@ export const tillSessions = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     hotelId: uuid('hotel_id').notNull().references(() => hotels.id, { onDelete: 'cascade' }),
     tillNumber: text('till_number').notNull(),
+    businessDate: text('business_date'),
     cashierUserId: uuid('cashier_user_id').notNull().references(() => users.id),
     status: text('status').notNull().default('open'), // open | closed
     openingFloat: numeric('opening_float', { precision: 14, scale: 2 }).notNull().default('0'),

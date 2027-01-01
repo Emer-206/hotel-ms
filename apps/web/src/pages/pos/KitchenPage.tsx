@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '../../lib/api';
+import { useEffect } from 'react';
+import { beep } from '../../lib/print';
 
 type Ticket = {
   id: string; ticketNumber: string; orderId: string; orderNumber: string; orderType: string;
@@ -20,6 +22,13 @@ export function KitchenPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['kitchen-tickets'] })
   });
   const tickets = query.data?.data ?? [];
+
+  useEffect(() => {
+    const pending = tickets.filter((t) => t.status === 'pending').length;
+    const prev = Number(localStorage.getItem('kitchen_pending_count') || '0');
+    if (pending > prev) beep();
+    localStorage.setItem('kitchen_pending_count', String(pending));
+  }, [tickets]);
 
   return (
     <div className="space-y-6">

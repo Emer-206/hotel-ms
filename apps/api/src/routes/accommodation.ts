@@ -586,12 +586,18 @@ accommodationRoutes.post('/reservations/:id/check-out', requirePermission('rooms
       if (folio.status !== 'open') throw new BusinessError('Folio already closed');
 
       const charges = await tx.select().from(guestCharges).where(eq(guestCharges.reservationId, id));
-      const byType: Record<string, number> = { room_night: 0, restaurant: 0, bar: 0, other: 0 };
+      const unrecognizedByType: Record<string, number> = { room_night: 0, restaurant: 0, bar: 0, other: 0 };
+      let posOriginatedTotal = 0;
       for (const ch of charges as any[]) {
-        const t = ch.chargeType as string;
-        byType[t] = (byType[t] ?? 0) + Number(ch.amount);
+        if (ch.orderId) {
+          posOriginatedTotal += Number(ch.amount);
+        } else {
+          const t = ch.chargeType as string;
+          unrecognizedByType[t] = (unrecognizedByType[t] ?? 0) + Number(ch.amount);
+        }
       }
-      const totalCharges = Object.values(byType).reduce((s, v) => s + v, 0);
+      const unrecognizedTotal = Object.values(unrecognizedByType).reduce((s, v) => s + v, 0);
+      const totalCharges = unrecognizedTotal + posOriginatedTotal;
       const paid = Number(folio.totalPayments);
       const applied = Math.min(paid, totalCharges);
       const balance = Math.round((totalCharges - applied) * 100) / 100;
@@ -600,8 +606,13 @@ accommodationRoutes.post('/reservations/:id/check-out', requirePermission('rooms
         const revMap: Record<string, string> = { room_night: '4000', restaurant: '4010', bar: '4020', other: '4040' };
         const lines: any[] = [];
         if (applied > 0.009) lines.push({ accountCode: '2100', debit: applied, memo: `Deposits applied ${res.reservationNumber}` });
-        if (balance > 0.009) lines.push({ accountCode: '1100', debit: balance, memo: `Balance due ${res.reservationNumber}` });
-        for (const [t, amt] of Object.entries(byType)) {
+        if (unrecognizedTotal > applied + 0.009) {
+          lines.push({ accountCode: '1100', debit: unrecognizedTotal - applied, memo: `Balance due (new charges) ${res.reservationNumber}` });
+        }
+        if (applied > unrecognizedTotal + 0.009) {
+          lines.push({ accountCode: '1100', credit: applied - unrecognizedTotal, memo: `Deposits applied to prior charges ${res.reservationNumber}` });
+        }
+        for (const [t, amt] of Object.entries(unrecognizedByType)) {
           if (amt > 0.009) lines.push({ accountCode: revMap[t] ?? '4040', credit: amt, memo: `${t} ${res.reservationNumber}` });
         }
         await postJournalEntry(tx, {
@@ -635,7 +646,7 @@ accommodationRoutes.post('/reservations/:id/check-out', requirePermission('rooms
       const rrRows = await tx.select().from(reservationRooms).where(eq(reservationRooms.reservationId, id));
       const roomIds = (rrRows as any[]).map((r: any) => r.roomId);
       if (roomIds.length) {
-        await tx.update(rooms).set({ status: 'available', updatedAt: new Date() })
+        await tx.update(rooms).set({ status: 'cleaning', updatedAt: new Date() })
           .where(and(eq(rooms.hotelId, auth.hotelId), inArray(rooms.id, roomIds)));
       }
 
@@ -669,4 +680,225 @@ accommodationRoutes.post('/reservations/:id/cancel', requirePermission('rooms.re
     action: 'rooms.reservation.cancel', entityType: 'reservation', entityId: id, after: { reason }
   });
   return c.json({ ok: true });
+});
+
+// ---------- Room extension ----------
+const extendSchema = z.object({ nights: z.number().int().positive().max(365) });
+
+accommodationRoutes.post('/reservations/:id/extend', requirePermission('rooms.checkin'), zValidator('json', extendSchema), async (c) => {
+  const auth = c.get('auth'); const db = c.get('db'); const id = c.req.param('id'); const body = c.req.valid('json');
+  try {
+    const result = await db.transaction(async (tx) => {
+      const res = (await tx.select().from(reservations)
+        .where(and(eq(reservations.id, id), eq(reservations.hotelId, auth.hotelId))).limit(1))[0];
+      if (!res) throw new BusinessError('Reservation not found');
+      if (res.status !== 'checked_in') throw new BusinessError('Only checked-in reservations can be extended');
+
+      const folio = (await tx.select().from(guestFolios)
+        .where(eq(guestFolios.reservationId, id)).limit(1))[0];
+      if (!folio || folio.status !== 'open') throw new BusinessError('Guest folio is not open');
+
+      const rrRows = await tx.select().from(reservationRooms).where(eq(reservationRooms.reservationId, id));
+      if (!rrRows.length) throw new BusinessError('No rooms on this reservation');
+
+      const roomIds = (rrRows as any[]).map((r: any) => r.roomId);
+      const roomRows = await tx.select().from(rooms).where(and(eq(rooms.hotelId, auth.hotelId), inArray(rooms.id, roomIds)));
+      const roomMap = new Map<string, any>((roomRows as any[]).map((r: any) => [r.id, r]));
+
+      let added = 0;
+      for (const rr of rrRows as any[]) {
+        const room = roomMap.get(rr.roomId);
+        if (!room) throw new BusinessError('Room missing');
+        const oldNights = Number(rr.nights);
+        const rate = Number(rr.nightlyRate);
+        const newNights = oldNights + body.nights;
+        const newLineTotal = newNights * rate;
+        const extraAmount = body.nights * rate;
+
+        await tx.update(reservationRooms).set({
+          nights: newNights,
+          lineTotal: newLineTotal.toFixed(2)
+        }).where(eq(reservationRooms.id, rr.id));
+
+        await tx.insert(guestCharges).values({
+          hotelId: auth.hotelId, folioId: folio.id, reservationId: id,
+          chargeType: 'room_night',
+          description: `Room ${room.roomNumber} — ${body.nights} extra night(s) (extension)`,
+          quantity: String(body.nights), unitPrice: rate.toFixed(2),
+          amount: extraAmount.toFixed(2), postedByUserId: auth.userId
+        });
+        added += extraAmount;
+      }
+
+      const newCheckOut = new Date(res.checkOutDate);
+      newCheckOut.setUTCDate(newCheckOut.getUTCDate() + body.nights);
+
+      const newCharges = Number(folio.totalCharges) + added;
+      const newBalance = newCharges - Number(folio.totalPayments);
+      const newRoomTotal = Number(res.roomTotal) + added;
+
+      await tx.update(guestFolios).set({
+        totalCharges: newCharges.toFixed(2), balanceDue: newBalance.toFixed(2), updatedAt: new Date()
+      }).where(eq(guestFolios.id, folio.id));
+      await tx.update(reservations).set({
+        checkOutDate: newCheckOut,
+        roomTotal: newRoomTotal.toFixed(2),
+        chargesTotal: newCharges.toFixed(2),
+        balanceDue: newBalance.toFixed(2),
+        updatedAt: new Date()
+      }).where(eq(reservations.id, id));
+
+      return { added, newCheckOut };
+    });
+
+    await writeAudit(c, {
+      hotelId: auth.hotelId, userId: auth.userId,
+      action: 'rooms.reservation.extend', entityType: 'reservation', entityId: id,
+      after: { nights: body.nights, added: result.added }
+    });
+    return c.json({ ok: true, data: result });
+  } catch (err) {
+    if (err instanceof BusinessError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
+});
+
+// ---------- Room change ----------
+const changeRoomSchema = z.object({
+  fromRoomId: z.string().uuid(),
+  toRoomId: z.string().uuid(),
+  nightlyRate: z.number().nonnegative().optional()
+});
+
+accommodationRoutes.post('/reservations/:id/change-room', requirePermission('rooms.checkin'), zValidator('json', changeRoomSchema), async (c) => {
+  const auth = c.get('auth'); const db = c.get('db'); const id = c.req.param('id'); const body = c.req.valid('json');
+  if (body.fromRoomId === body.toRoomId) return c.json({ error: 'Source and destination rooms must differ' }, 400);
+  try {
+    const result = await db.transaction(async (tx) => {
+      const res = (await tx.select().from(reservations)
+        .where(and(eq(reservations.id, id), eq(reservations.hotelId, auth.hotelId))).limit(1))[0];
+      if (!res) throw new BusinessError('Reservation not found');
+      if (res.status !== 'checked_in') throw new BusinessError('Only checked-in reservations can change rooms');
+
+      const folio = (await tx.select().from(guestFolios)
+        .where(eq(guestFolios.reservationId, id)).limit(1))[0];
+      if (!folio || folio.status !== 'open') throw new BusinessError('Guest folio is not open');
+
+      const rrRows = await tx.select().from(reservationRooms).where(eq(reservationRooms.reservationId, id));
+      const existingRR = (rrRows as any[]).find((r: any) => r.roomId === body.fromRoomId);
+      if (!existingRR) throw new BusinessError('Guest is not currently assigned to that room');
+      if ((rrRows as any[]).some((r: any) => r.roomId === body.toRoomId)) throw new BusinessError('Destination room is already assigned to this reservation');
+
+      const toRoom = (await tx.select().from(rooms)
+        .where(and(eq(rooms.id, body.toRoomId), eq(rooms.hotelId, auth.hotelId))).limit(1))[0];
+      if (!toRoom) throw new BusinessError('Destination room not found');
+      if (!toRoom.isActive) throw new BusinessError('Destination room is inactive');
+      if (toRoom.status === 'occupied' || toRoom.status === 'maintenance' || toRoom.status === 'inactive') {
+        throw new BusinessError(`Destination room ${toRoom.roomNumber} is not available (${toRoom.status})`);
+      }
+      const fromRoom = (await tx.select().from(rooms)
+        .where(and(eq(rooms.id, body.fromRoomId), eq(rooms.hotelId, auth.hotelId))).limit(1))[0];
+      if (!fromRoom) throw new BusinessError('Source room not found');
+
+      const toCategory = (await tx.select().from(roomCategories).where(eq(roomCategories.id, toRoom.categoryId)).limit(1))[0];
+      const oldRate = Number(existingRR.nightlyRate);
+      const newRate = body.nightlyRate !== undefined
+        ? body.nightlyRate
+        : toRoom.rateOverride != null
+          ? Number(toRoom.rateOverride)
+          : Number(toCategory?.baseRate ?? oldRate);
+      const nights = Number(existingRR.nights);
+      const deltaAmount = (newRate - oldRate) * nights;
+
+      await tx.delete(reservationRooms).where(eq(reservationRooms.id, existingRR.id));
+      await tx.insert(reservationRooms).values({
+        reservationId: id, roomId: body.toRoomId,
+        nightlyRate: newRate.toFixed(2), nights, lineTotal: (newRate * nights).toFixed(2)
+      });
+
+      await tx.update(rooms).set({ status: 'cleaning', updatedAt: new Date() }).where(eq(rooms.id, body.fromRoomId));
+      await tx.update(rooms).set({ status: 'occupied', updatedAt: new Date() }).where(eq(rooms.id, body.toRoomId));
+
+      await tx.insert(checkIns).values({
+        hotelId: auth.hotelId, reservationId: id, roomId: body.toRoomId,
+        checkedInByUserId: auth.userId,
+        notes: `Room change from ${fromRoom.roomNumber} to ${toRoom.roomNumber}`
+      });
+
+      if (Math.abs(deltaAmount) > 0.009) {
+        await tx.insert(guestCharges).values({
+          hotelId: auth.hotelId, folioId: folio.id, reservationId: id,
+          chargeType: 'room_night',
+          description: `Room change ${fromRoom.roomNumber} → ${toRoom.roomNumber} rate adjustment`,
+          quantity: String(nights), unitPrice: (newRate - oldRate).toFixed(2),
+          amount: deltaAmount.toFixed(2), postedByUserId: auth.userId
+        });
+      }
+
+      const newRoomTotal = Math.round((Number(res.roomTotal) + deltaAmount) * 100) / 100;
+      const newCharges = Math.round((Number(folio.totalCharges) + deltaAmount) * 100) / 100;
+      const newBalance = Math.round((newCharges - Number(folio.totalPayments)) * 100) / 100;
+
+      await tx.update(guestFolios).set({
+        totalCharges: newCharges.toFixed(2), balanceDue: newBalance.toFixed(2), updatedAt: new Date()
+      }).where(eq(guestFolios.id, folio.id));
+      await tx.update(reservations).set({
+        roomTotal: newRoomTotal.toFixed(2),
+        chargesTotal: newCharges.toFixed(2),
+        balanceDue: newBalance.toFixed(2),
+        updatedAt: new Date()
+      }).where(eq(reservations.id, id));
+
+      return { fromRoomNumber: fromRoom.roomNumber, toRoomNumber: toRoom.roomNumber, deltaAmount };
+    });
+
+    await writeAudit(c, {
+      hotelId: auth.hotelId, userId: auth.userId,
+      action: 'rooms.reservation.change_room', entityType: 'reservation', entityId: id, after: result
+    });
+    return c.json({ ok: true, data: result });
+  } catch (err) {
+    if (err instanceof BusinessError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
+});
+
+// ---------- Room calendar ----------
+accommodationRoutes.get('/calendar', requirePermission('rooms.view'), async (c) => {
+  const auth = c.get('auth'); const db = c.get('db');
+  const fromParam = c.req.query('from');
+  const toParam = c.req.query('to');
+  const from = fromParam ? new Date(fromParam) : new Date(new Date().setUTCHours(0, 0, 0, 0));
+  const to = toParam ? new Date(toParam) : new Date(from.getTime() + 14 * 86400000);
+
+  const roomRows = await db.select({
+    id: rooms.id, roomNumber: rooms.roomNumber, status: rooms.status,
+    categoryName: roomCategories.name, isActive: rooms.isActive
+  }).from(rooms)
+    .leftJoin(roomCategories, eq(rooms.categoryId, roomCategories.id))
+    .where(and(eq(rooms.hotelId, auth.hotelId), eq(rooms.isActive, true)))
+    .orderBy(asc(rooms.roomNumber));
+
+  const bookingRows = await db.select({
+    id: reservations.id,
+    reservationNumber: reservations.reservationNumber,
+    guestName: sql<string>`${guests.firstName} || ' ' || ${guests.lastName}`,
+    status: reservations.status,
+    checkInDate: reservations.checkInDate,
+    checkOutDate: reservations.checkOutDate,
+    roomId: reservationRooms.roomId,
+    roomNumber: rooms.roomNumber
+  }).from(reservationRooms)
+    .innerJoin(reservations, eq(reservationRooms.reservationId, reservations.id))
+    .innerJoin(guests, eq(reservations.guestId, guests.id))
+    .innerJoin(rooms, eq(reservationRooms.roomId, rooms.id))
+    .where(and(
+      eq(reservations.hotelId, auth.hotelId),
+      inArray(reservations.status, ['booked', 'checked_in']),
+      lt(reservations.checkInDate, to),
+      gt(reservations.checkOutDate, from)
+    ))
+    .orderBy(asc(reservations.checkInDate));
+
+  return c.json({ data: { rooms: roomRows, bookings: bookingRows, from: from.toISOString(), to: to.toISOString() } });
 });

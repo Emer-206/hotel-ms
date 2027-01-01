@@ -16,6 +16,7 @@ import { accommodationRoutes } from './routes/accommodation';
 import { payrollRoutes } from './routes/payroll';
 import { eventsRoutes } from './routes/events';
 import { reportsRoutes } from './routes/reports';
+import { maintenanceRoutes } from './routes/maintenance';
 
 const app = new Hono<AppEnv>();
 
@@ -50,6 +51,7 @@ app.route('/api/accommodation', accommodationRoutes);
 app.route('/api/payroll', payrollRoutes);
 app.route('/api/events', eventsRoutes);
 app.route('/api/reports', reportsRoutes);
+app.route('/api/maintenance', maintenanceRoutes);
 
 app.notFound((c) => c.json({ error: 'Not found' }, 404));
 

@@ -3,7 +3,10 @@ import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import {
+  approvalRequests,
   cashHandovers,
+  guestCharges,
+  guestFolios,
   kitchenTickets,
   menuCategories,
   menuItems,
@@ -14,6 +17,7 @@ import {
   products,
   recipeItems,
   recipes,
+  reservations,
   restaurantTables,
   stockLocations,
   tillSessions,
@@ -665,9 +669,11 @@ posRoutes.post('/orders/:id/cancel', requirePermission('pos.order.manage'), asyn
 
 // ---------- Payments (Phase 4 lightweight; till confirmation Phase 5) ----------
 const paymentSchema = z.object({
-  method: z.enum(['cash', 'mtn', 'airtel', 'bank', 'credit']),
+  method: z.enum(['cash', 'mtn', 'airtel', 'bank', 'credit', 'room']),
   amount: z.number().positive(),
-  reference: z.string().trim().max(120).nullable().optional()
+  reference: z.string().trim().max(120).nullable().optional(),
+  idempotencyKey: z.string().trim().min(8).max(100).optional(),
+  reservationId: z.string().uuid().optional()
 });
 
 posRoutes.post('/orders/:id/payments', requirePermission('pos.payment.record'), zValidator('json', paymentSchema), async (c) => {
@@ -675,6 +681,15 @@ posRoutes.post('/orders/:id/payments', requirePermission('pos.payment.record'), 
   const db = c.get('db');
   const id = c.req.param('id');
   const body = c.req.valid('json');
+  if (body.idempotencyKey) {
+    const existing = await db.select().from(payments)
+      .where(and(
+        eq(payments.hotelId, auth.hotelId),
+        eq(payments.idempotencyKey, body.idempotencyKey)
+      )).limit(1);
+    if (existing[0]) return c.json({ data: existing[0], idempotent: true }, 200);
+  }
+
   try {
     const result = await db.transaction(async (tx) => {
       const rows = await tx.select().from(orders)
@@ -690,6 +705,7 @@ posRoutes.post('/orders/:id/payments', requirePermission('pos.payment.record'), 
         amount: body.amount.toFixed(2),
         status: 'confirmed',
         reference: body.reference ?? null,
+        idempotencyKey: body.idempotencyKey ?? null,
         receivedByUserId: auth.userId,
         confirmedByUserId: auth.userId
       }).returning();
@@ -740,7 +756,38 @@ posRoutes.post('/orders/:id/payments', requirePermission('pos.payment.record'), 
         }
       }
 
-      if (body.method !== 'credit') {
+      if (body.method === 'room') {
+        if (!body.reservationId) throw new BusinessError('reservationId is required for room charge');
+        const resRow = (await tx.select().from(reservations)
+          .where(and(eq(reservations.id, body.reservationId), eq(reservations.hotelId, auth.hotelId))).limit(1))[0];
+        if (!resRow) throw new BusinessError('Reservation not found');
+        if (resRow.status !== 'checked_in') throw new BusinessError('Only checked-in guests can charge to room');
+
+        const folioRow = (await tx.select().from(guestFolios)
+          .where(eq(guestFolios.reservationId, body.reservationId)).limit(1))[0];
+        if (!folioRow || folioRow.status !== 'open') throw new BusinessError('Guest folio is not open');
+
+        const chargeType = order.orderType === 'bar' ? 'bar' : 'restaurant';
+        await tx.insert(guestCharges).values({
+          hotelId: auth.hotelId, folioId: folioRow.id,
+          reservationId: body.reservationId, orderId: order.id,
+          chargeType,
+          description: `POS Order ${order.orderNumber}`,
+          quantity: '1', unitPrice: body.amount.toFixed(2),
+          amount: body.amount.toFixed(2), postedByUserId: auth.userId
+        });
+
+        const newCharges = Number(folioRow.totalCharges) + body.amount;
+        const newBalance = newCharges - Number(folioRow.totalPayments);
+        await tx.update(guestFolios).set({
+          totalCharges: newCharges.toFixed(2), balanceDue: newBalance.toFixed(2), updatedAt: new Date()
+        }).where(eq(guestFolios.id, folioRow.id));
+        await tx.update(reservations).set({
+          chargesTotal: newCharges.toFixed(2), balanceDue: newBalance.toFixed(2), updatedAt: new Date()
+        }).where(eq(reservations.id, body.reservationId));
+      }
+
+      if (body.method !== 'credit' && body.method !== 'room') {
         const acct = body.method === 'cash' ? '1000' : body.method === 'mtn' ? '1010' : body.method === 'airtel' ? '1020' : '1030';
         await postJournalEntry(tx, {
           hotelId: auth.hotelId,
@@ -763,6 +810,163 @@ posRoutes.post('/orders/:id/payments', requirePermission('pos.payment.record'), 
       after: { orderId: id, amount: body.amount, method: body.method }
     });
     return c.json({ data: result }, 201);
+  } catch (err) {
+    if (err instanceof BusinessError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
+});
+
+// ---------- Payment reversal request ----------
+const paymentReversalSchema = z.object({
+  reason: z.string().trim().min(3).max(500)
+});
+
+posRoutes.post('/orders/:id/payments/:paymentId/reversal-request', requirePermission('pos.payment.record'), zValidator('json', paymentReversalSchema), async (c) => {
+  const auth = c.get('auth');
+  const db = c.get('db');
+  const { id: orderId, paymentId } = c.req.param();
+  const { reason } = c.req.valid('json');
+
+  const pay = await db.select().from(payments)
+    .where(and(
+      eq(payments.id, paymentId),
+      eq(payments.orderId, orderId),
+      eq(payments.hotelId, auth.hotelId)
+    )).limit(1);
+  if (!pay[0]) return c.json({ error: 'Payment not found' }, 404);
+  if (pay[0].status === 'reversed') return c.json({ error: 'Payment already reversed' }, 409);
+  if (pay[0].method === 'credit') return c.json({ error: 'Credit payments are reversed at journal level' }, 400);
+
+  const existing = await db.select().from(approvalRequests)
+    .where(and(
+      eq(approvalRequests.hotelId, auth.hotelId),
+      eq(approvalRequests.requestType, 'payment_reversal'),
+      eq(approvalRequests.entityId, paymentId),
+      eq(approvalRequests.status, 'pending')
+    )).limit(1);
+  if (existing[0]) return c.json({ error: 'A reversal request is already pending for this payment' }, 409);
+
+  const ins = await db.insert(approvalRequests).values({
+    hotelId: auth.hotelId,
+    requestType: 'payment_reversal',
+    entityType: 'payment',
+    entityId: paymentId,
+    amount: pay[0].amount,
+    reason,
+    requestedByUserId: auth.userId
+  }).returning();
+
+  await writeAudit(c, {
+    hotelId: auth.hotelId, userId: auth.userId,
+    action: 'pos.payment.reversal.request', entityType: 'payment',
+    entityId: paymentId, after: { reason, amount: pay[0].amount }
+  });
+  return c.json({ data: ins[0] }, 201);
+});
+
+// ---------- Order item modification (only while order is open) ----------
+const addOrderItemSchema = z.object({
+  menuItemId: z.string().uuid().nullable().optional(),
+  productId: z.string().uuid(),
+  quantity: z.number().positive(),
+  unitPrice: z.number().nonnegative().optional(),
+  notes: z.string().trim().max(300).nullable().optional()
+});
+
+posRoutes.post('/orders/:id/items', requirePermission('pos.order.manage'), zValidator('json', addOrderItemSchema), async (c) => {
+  const auth = c.get('auth');
+  const db = c.get('db');
+  const id = c.req.param('id');
+  const body = c.req.valid('json');
+
+  try {
+    await db.transaction(async (tx) => {
+      const order = (await tx.select().from(orders)
+        .where(and(eq(orders.id, id), eq(orders.hotelId, auth.hotelId))).limit(1))[0];
+      if (!order) throw new BusinessError('Order not found');
+      if (order.status !== 'open') throw new BusinessError('Items can only be added to open orders (before kitchen send)');
+
+      const prod = (await tx.select().from(products)
+        .where(and(eq(products.id, body.productId), eq(products.hotelId, auth.hotelId))).limit(1))[0];
+      if (!prod) throw new BusinessError('Product not found');
+
+      let menuItem: any = null;
+      if (body.menuItemId) {
+        const mi = (await tx.select().from(menuItems)
+          .where(and(eq(menuItems.id, body.menuItemId), eq(menuItems.hotelId, auth.hotelId))).limit(1))[0];
+        if (mi) menuItem = mi;
+      }
+
+      const unitPrice = body.unitPrice !== undefined
+        ? body.unitPrice
+        : menuItem ? Number(menuItem.sellingPrice) : Number(prod.sellingPrice);
+      const lineTotal = unitPrice * body.quantity;
+
+      await tx.insert(orderItems).values({
+        orderId: id,
+        productId: body.productId,
+        menuItemId: body.menuItemId ?? null,
+        nameSnapshot: menuItem ? menuItem.name : prod.name,
+        quantity: body.quantity.toFixed(3),
+        unitPrice: unitPrice.toFixed(2),
+        lineTotal: lineTotal.toFixed(2),
+        notes: body.notes ?? null
+      });
+
+      const all = (await tx.select().from(orderItems).where(eq(orderItems.orderId, id))) as any[];
+      const newSubtotal = all.reduce((s, it) => s + Number(it.lineTotal), 0);
+      const newBalance = Math.max(0, newSubtotal - Number(order.paidAmount));
+      await tx.update(orders).set({
+        subtotal: newSubtotal.toFixed(2),
+        total: newSubtotal.toFixed(2),
+        balanceDue: newBalance.toFixed(2),
+        updatedAt: new Date()
+      }).where(eq(orders.id, id));
+    });
+
+    await writeAudit(c, {
+      hotelId: auth.hotelId, userId: auth.userId,
+      action: 'pos.order.item.add', entityType: 'order', entityId: id,
+      after: { productId: body.productId, quantity: body.quantity }
+    });
+    return c.json({ ok: true }, 201);
+  } catch (err) {
+    if (err instanceof BusinessError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
+});
+
+posRoutes.delete('/orders/:id/items/:itemId', requirePermission('pos.order.manage'), async (c) => {
+  const auth = c.get('auth');
+  const db = c.get('db');
+  const { id, itemId } = c.req.param();
+
+  try {
+    await db.transaction(async (tx) => {
+      const order = (await tx.select().from(orders)
+        .where(and(eq(orders.id, id), eq(orders.hotelId, auth.hotelId))).limit(1))[0];
+      if (!order) throw new BusinessError('Order not found');
+      if (order.status !== 'open') throw new BusinessError('Items can only be removed from open orders');
+
+      await tx.delete(orderItems).where(and(eq(orderItems.id, itemId), eq(orderItems.orderId, id)));
+
+      const all = (await tx.select().from(orderItems).where(eq(orderItems.orderId, id))) as any[];
+      const newSubtotal = all.reduce((s, it) => s + Number(it.lineTotal), 0);
+      const newBalance = Math.max(0, newSubtotal - Number(order.paidAmount));
+      await tx.update(orders).set({
+        subtotal: newSubtotal.toFixed(2),
+        total: newSubtotal.toFixed(2),
+        balanceDue: newBalance.toFixed(2),
+        updatedAt: new Date()
+      }).where(eq(orders.id, id));
+    });
+
+    await writeAudit(c, {
+      hotelId: auth.hotelId, userId: auth.userId,
+      action: 'pos.order.item.remove', entityType: 'order', entityId: id,
+      after: { itemId }
+    });
+    return c.json({ ok: true });
   } catch (err) {
     if (err instanceof BusinessError) return c.json({ error: err.message }, 400);
     throw err;

@@ -143,16 +143,22 @@ export const payments = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     hotelId: uuid('hotel_id').notNull().references(() => hotels.id, { onDelete: 'cascade' }),
     orderId: uuid('order_id').references(() => orders.id, { onDelete: 'set null' }),
-    method: text('method').notNull(), // cash | mtn | airtel | bank | credit
+    method: text('method').notNull(),
     amount: numeric('amount', { precision: 14, scale: 2 }).notNull(),
-    status: text('status').notNull().default('pending'), // pending | confirmed | reversed
+    status: text('status').notNull().default('pending'),
     reference: text('reference'),
+    idempotencyKey: text('idempotency_key'),
+    reversedAt: timestamp('reversed_at', { withTimezone: true }),
+    reversedByUserId: uuid('reversed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
     receivedByUserId: uuid('received_by_user_id').references(() => users.id, { onDelete: 'set null' }),
     confirmedByUserId: uuid('confirmed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
     paidAt: timestamp('paid_at', { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
   },
-  (t) => [index('payments_hotel_order_idx').on(t.hotelId, t.orderId)]
+  (t) => [
+    index('payments_hotel_order_idx').on(t.hotelId, t.orderId),
+    uniqueIndex('payments_hotel_idem_uq').on(t.hotelId, t.idempotencyKey)
+  ]
 );
 
 export const paymentAllocations = pgTable('payment_allocations', {

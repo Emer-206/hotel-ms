@@ -37,6 +37,7 @@ export function TillPage() {
 
   const [tab, setTab] = useState<'session' | 'handovers' | 'history'>('session');
   const [openingFloat, setOpeningFloat] = useState('0');
+  const [businessDate, setBusinessDate] = useState(new Date().toISOString().slice(0, 10));
   const [openNotes, setOpenNotes] = useState('');
   const [txType, setTxType] = useState('cash_expense');
   const [txAmount, setTxAmount] = useState('');
@@ -66,7 +67,7 @@ export function TillPage() {
   const openMut = useMutation({
     mutationFn: () => apiFetch('/api/till/sessions/open', {
       method: 'POST',
-      body: JSON.stringify({ openingFloat: Number(openingFloat) || 0, notes: openNotes.trim() || null })
+      body: JSON.stringify({ openingFloat: Number(openingFloat) || 0, businessDate, notes: openNotes.trim() || null })
     }),
     onSuccess: () => {
       setOpeningFloat('0'); setOpenNotes('');
@@ -143,6 +144,10 @@ export function TillPage() {
                   <input type="number" min="0" step="100" value={openingFloat} onChange={(e) => setOpeningFloat(e.target.value)} className="w-40 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                 </div>
                 <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Business date</label>
+                  <input type="date" value={businessDate} onChange={(e) => setBusinessDate(e.target.value)} className="w-40 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                </div>
+                <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Notes</label>
                   <input value={openNotes} onChange={(e) => setOpenNotes(e.target.value)} className="w-64 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
                 </div>
@@ -164,7 +169,7 @@ export function TillPage() {
                   <Wallet className="h-5 w-5 text-teal-700" />
                   <h2 className="text-lg font-semibold text-slate-900">{current.session.tillNumber}</h2>
                   <span className="rounded-full bg-emerald-50 text-emerald-700 px-2 py-0.5 text-xs font-medium">OPEN</span>
-                  <span className="text-xs text-slate-500">opened {new Date(current.session.openedAt).toLocaleString()}</span>
+                  <span className="text-xs text-slate-500">business date {(current.session as any).businessDate ?? '—'} · opened {new Date(current.session.openedAt).toLocaleString()}</span>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-4">
                   <div className="rounded-lg border border-slate-200 p-3"><div className="text-xs text-slate-500">Opening float</div><div className="text-lg font-semibold text-slate-900">{current.summary.openingFloat.toLocaleString()}</div></div>

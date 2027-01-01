@@ -27,6 +27,7 @@ export function FrontDeskPage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [showNew, setShowNew] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showCalendar, setShowCalendar] = useState(false);
 
   const resQuery = useQuery({
     queryKey: ['acc-reservations', statusFilter],
@@ -41,11 +42,18 @@ export function FrontDeskPage() {
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Front Desk & Reservations</h1>
           <p className="text-sm text-slate-500 mt-1">Bookings, check-in, folio charges, deposits and check-out.</p>
         </div>
-        <button onClick={() => setShowNew(true)} className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white text-sm font-medium px-4 py-2">
-          <Plus className="h-4 w-4" /> New Reservation
-        </button>
+        <div className="flex gap-2">
+          <button onClick={() => setShowCalendar((v) => !v)} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 text-slate-700 text-sm font-medium px-4 py-2">
+            {showCalendar ? 'List View' : 'Calendar View'}
+          </button>
+          <button onClick={() => setShowNew(true)} className="inline-flex items-center gap-2 rounded-lg bg-slate-900 text-white text-sm font-medium px-4 py-2">
+            <Plus className="h-4 w-4" /> New Reservation
+          </button>
+        </div>
       </div>
 
+      {showCalendar && <RoomCalendar />}
+      <div className={showCalendar ? 'hidden' : ''}>
       <div className="flex flex-wrap gap-2">
         {['', 'booked', 'checked_in', 'checked_out', 'cancelled'].map((s) => (
           <button key={s || 'all'} onClick={() => setStatusFilter(s)} className={`rounded-lg px-3 py-1.5 text-xs capitalize ${statusFilter === s ? 'bg-slate-900 text-white' : 'border border-slate-300 text-slate-700'}`}>
@@ -90,6 +98,7 @@ export function FrontDeskPage() {
             {rows.length === 0 && <tr><td colSpan={9} className="px-4 py-8 text-center text-sm text-slate-500">No reservations yet.</td></tr>}
           </tbody>
         </table>
+      </div>
       </div>
 
       {showNew && (
@@ -301,6 +310,16 @@ function ReservationDetailModal({ id, onClose }: { id: string; onClose: () => vo
   const [payRef, setPayRef] = useState('');
   const [cancelReason, setCancelReason] = useState('');
 
+  const [extendNights, setExtendNights] = useState('1');
+  const [changeFromRoomId, setChangeFromRoomId] = useState('');
+  const [changeToRoomId, setChangeToRoomId] = useState('');
+  const [changeRate, setChangeRate] = useState('');
+
+  const allRoomsQuery = useQuery({
+    queryKey: ['acc-rooms'],
+    queryFn: () => apiFetch<{ data: { id: string; roomNumber: string; categoryName: string; status: string; isActive: boolean; effectiveRate: number }[] }>('/api/accommodation/rooms')
+  });
+
   const detailQuery = useQuery({ queryKey: ['acc-reservation', id], queryFn: () => apiFetch<Detail>(`/api/accommodation/reservations/${id}`) });
 
   const refresh = () => {
@@ -316,6 +335,23 @@ function ReservationDetailModal({ id, onClose }: { id: string; onClose: () => vo
     onSuccess: refresh
   });
   const cancelMut = useMutation({ mutationFn: () => apiFetch(`/api/accommodation/reservations/${id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: cancelReason || null }) }), onSuccess: refresh });
+    const extendMut = useMutation({
+    mutationFn: () => apiFetch(`/api/accommodation/reservations/${id}/extend`, {
+      method: 'POST', body: JSON.stringify({ nights: Number(extendNights) || 1 })
+    }),
+    onSuccess: () => { setExtendNights('1'); refresh(); }
+  });
+  const changeRoomMut = useMutation({
+    mutationFn: () => apiFetch(`/api/accommodation/reservations/${id}/change-room`, {
+      method: 'POST',
+      body: JSON.stringify({
+        fromRoomId: changeFromRoomId,
+        toRoomId: changeToRoomId,
+        nightlyRate: changeRate ? Number(changeRate) : undefined
+      })
+    }),
+    onSuccess: () => { setChangeFromRoomId(''); setChangeToRoomId(''); setChangeRate(''); refresh(); }
+  });
   const chargeMut = useMutation({
     mutationFn: () => apiFetch(`/api/accommodation/reservations/${id}/charges`, {
       method: 'POST',
@@ -368,6 +404,29 @@ function ReservationDetailModal({ id, onClose }: { id: string; onClose: () => vo
               <LogOut className="h-4 w-4" /> {checkoutMut.isPending ? 'Checking out…' : 'Check Out'}
             </button>
           )}
+
+                    {isCheckedIn && canCheckin && (
+            <div className="inline-flex items-center gap-2">
+              <input type="number" min="1" step="1" value={extendNights} onChange={(e) => setExtendNights(e.target.value)} className="w-16 rounded-lg border border-slate-300 px-2 py-1.5 text-sm" />
+              <button onClick={() => extendMut.mutate()} disabled={extendMut.isPending} className="rounded-lg border border-slate-300 text-sm px-3 py-2">{extendMut.isPending ? 'Extending…' : 'Extend Stay'}</button>
+            </div>
+          )}
+          {isCheckedIn && canCheckin && rooms.length > 0 && (
+            <div className="inline-flex flex-wrap items-center gap-2">
+              <select value={changeFromRoomId} onChange={(e) => setChangeFromRoomId(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm bg-white">
+                <option value="">From room…</option>
+                {rooms.map((r) => <option key={r.id} value={r.roomId}>Room {r.roomNumber}</option>)}
+              </select>
+              <select value={changeToRoomId} onChange={(e) => setChangeToRoomId(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm bg-white">
+                <option value="">To room…</option>
+                {(allRoomsQuery.data?.data ?? []).filter((r) => r.isActive && r.status !== 'occupied' && r.status !== 'maintenance' && r.status !== 'inactive').map((r) => (
+                  <option key={r.id} value={r.id}>Room {r.roomNumber} ({r.categoryName}) — {r.effectiveRate.toLocaleString()}/night</option>
+                ))}
+              </select>
+              <input type="number" min="0" step="100" value={changeRate} onChange={(e) => setChangeRate(e.target.value)} placeholder="Rate override (optional)" className="w-40 rounded-lg border border-slate-300 px-2 py-1.5 text-sm" />
+              <button onClick={() => changeRoomMut.mutate()} disabled={changeRoomMut.isPending || !changeFromRoomId || !changeToRoomId} className="rounded-lg border border-slate-300 text-sm px-3 py-2 disabled:opacity-50">{changeRoomMut.isPending ? 'Changing…' : 'Change Room'}</button>
+            </div>
+          )}
           {isBooked && canReserve && (
             <div className="inline-flex items-center gap-2">
               <input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Cancel reason" className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm" />
@@ -376,8 +435,8 @@ function ReservationDetailModal({ id, onClose }: { id: string; onClose: () => vo
           )}
         </div>
 
-        {(checkinMut.isError || checkoutMut.isError || cancelMut.isError) && (
-          <div className="text-sm text-red-600">{((checkinMut.error || checkoutMut.error || cancelMut.error) as Error).message}</div>
+        {(checkinMut.isError || checkoutMut.isError || cancelMut.isError || extendMut.isError || changeRoomMut.isError) && (
+          <div className="text-sm text-red-600">{((checkinMut.error || checkoutMut.error || cancelMut.error || extendMut.error || changeRoomMut.error) as Error).message}</div>
         )}
 
         {checkoutMut.isSuccess && checkoutMut.data && (
@@ -473,3 +532,92 @@ function ReservationDetailModal({ id, onClose }: { id: string; onClose: () => vo
     </div>
   );
 }
+
+function RoomCalendar() {
+  const [fromDate, setFromDate] = useState(new Date().toISOString().slice(0, 10));
+  const [daysCount, setDaysCount] = useState('14');
+
+  const from = new Date(`${fromDate}T00:00:00.000Z`);
+  const to = new Date(from.getTime() + (Number(daysCount) || 14) * 86400000);
+
+  const q = useQuery({
+    queryKey: ['acc-calendar', fromDate, daysCount],
+    queryFn: () => apiFetch<{ data: { rooms: any[]; bookings: any[] } }>(
+      `/api/accommodation/calendar?from=${encodeURIComponent(from.toISOString())}&to=${encodeURIComponent(to.toISOString())}`
+    )
+  });
+
+  const days = useMemo(() => {
+    const arr: string[] = [];
+    const n = Number(daysCount) || 14;
+    for (let i = 0; i < n; i++) arr.push(new Date(from.getTime() + i * 86400000).toISOString().slice(0, 10));
+    return arr;
+  }, [fromDate, daysCount]);
+
+  const data = q.data?.data;
+  const rooms = data?.rooms ?? [];
+  const bookings = data?.bookings ?? [];
+
+  function bookingFor(roomId: string, day: string) {
+    return bookings.find((b: any) => {
+      if (b.roomId !== roomId) return false;
+      const ci = new Date(b.checkInDate).toISOString().slice(0, 10);
+      const co = new Date(b.checkOutDate).toISOString().slice(0, 10);
+      return day >= ci && day < co;
+    });
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-3 items-end">
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">From</label>
+          <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-600 mb-1">Days</label>
+          <select value={daysCount} onChange={(e) => setDaysCount(e.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+            <option value="7">7 days</option>
+            <option value="14">14 days</option>
+            <option value="30">30 days</option>
+          </select>
+        </div>
+      </div>
+
+      {q.isLoading && <div className="text-sm text-slate-500">Loading calendar…</div>}
+
+      {data && (
+        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-slate-50 text-slate-500">
+              <tr>
+                <th className="px-3 py-2 sticky left-0 bg-slate-50">Room</th>
+                {days.map((d) => <th key={d} className="px-2 py-2 text-center">{d.slice(5)}</th>)}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rooms.map((r: any) => (
+                <tr key={r.id}>
+                  <td className="px-3 py-2 font-medium sticky left-0 bg-white">
+                    {r.roomNumber} <span className="text-slate-400">({r.status})</span>
+                  </td>
+                  {days.map((d) => {
+                    const b = bookingFor(r.id, d);
+                    return (
+                      <td key={d} className={`px-2 py-2 text-center border-l border-slate-100 ${
+                        b ? (b.status === 'checked_in' ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800') : ''}`}>
+                        {b ? (b.status === 'checked_in' ? 'IN' : 'B') : ''}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+              {rooms.length === 0 && <tr><td colSpan={days.length + 1} className="px-3 py-6 text-center text-slate-500">No rooms.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+

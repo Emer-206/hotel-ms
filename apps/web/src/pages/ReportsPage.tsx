@@ -16,6 +16,26 @@ const TABS = [
 
 type TabKey = typeof TABS[number]['key'];
 
+function exportTablesToCsv(filename: string) {
+  const area = document.getElementById('report-print-area');
+  if (!area) return;
+  const rows: string[][] = [];
+  area.querySelectorAll('table').forEach((t, idx) => {
+    rows.push([`Table ${idx + 1}`]);
+    t.querySelectorAll('tr').forEach((tr) => {
+      const cells = Array.from(tr.querySelectorAll('th,td')).map((td) => `"${(td.textContent || '').replace(/"/g, '""').trim()}"`);
+      rows.push(cells);
+    });
+    rows.push([]);
+  });
+  const csv = rows.map((r) => r.join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
 export function ReportsPage() {
   const { hasPermission } = useAuth();
   const canFinancial = hasPermission('reports.financial');
@@ -30,9 +50,15 @@ export function ReportsPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Reports</h1>
-        <p className="text-sm text-slate-500 mt-1">Operational and financial reporting from live data.</p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Reports</h1>
+          <p className="text-sm text-slate-500 mt-1">Operational and financial reporting from live data.</p>
+        </div>
+        <div className="flex gap-2 no-print">
+          <button onClick={() => exportTablesToCsv(`report-${tab}.csv`)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">Export Excel (CSV)</button>
+          <button onClick={() => window.print()} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">Export PDF (Print)</button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-end gap-3">
@@ -54,6 +80,8 @@ export function ReportsPage() {
         ))}
       </div>
 
+      
+      <div id="report-print-area" className="space-y-4">
       {tab === 'sales' && <SalesReport qs={qs} />}
       {tab === 'financial' && canFinancial && <FinancialReport qs={qs} />}
       {tab === 'stock' && <StockReport />}
@@ -62,6 +90,7 @@ export function ReportsPage() {
       {tab === 'payroll' && <PayrollReport qs={qs} />}
       {tab === 'events' && <EventsReport qs={qs} />}
       {tab === 'ar-ap' && canFinancial && <ArApReport />}
+      </div>
     </div>
   );
 }
